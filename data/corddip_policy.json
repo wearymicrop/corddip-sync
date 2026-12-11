@@ -1,0 +1,17 @@
+{
+  "policy_id": "corddip-rfl-2026",
+  "rule_version": 1,
+  "watermark_ts": 1735689600,
+  "lookback_window_sec": 86400,
+  "feature_anchors": {
+    "rfl_solids_pct": {"center": 19.5, "scale": 1.25},
+    "stretch_tension_n": {"center": 142.0, "scale": 18.0},
+    "oven_zone_temp_c": {"center": 218.0, "scale": 6.5},
+    "dwell_time_sec": {"center": 48.0, "scale": 5.0}
+  },
+  "gradient_clip_l2": 2.5,
+  "learning_rate": 0.045,
+  "min_safe_peel_n": 112.0,
+  "delam_z_threshold": 3.2,
+  "high_tenacity_codes": ["NY66-1400D2", "NY66-1890D2"]
+}

@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "corddip-sync"
+version = "0.1.0"
+description = "尼龙帘子布浸胶热定型粘合剥离力微批梯度累积与数值对齐引擎"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

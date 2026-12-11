@@ -1,0 +1,111 @@
+{
+  "batch_id": "dip-shift-2026-001",
+  "rule_version": 1,
+  "watermark_ts": 1735689600,
+  "records": [
+    {
+      "sample_id": "R01-OV1-001",
+      "roll_id": "ROLL-A101",
+      "oven_id": "OVEN-1",
+      "cord_grade": "NY66-1400D2",
+      "event_ts": 1735681200,
+      "rfl_solids_pct": 19.82,
+      "stretch_tension_n": 144.6,
+      "oven_zone_temp_c": 219.4,
+      "dwell_time_sec": 49.2,
+      "peel_force_n": 134.5,
+      "slot_mask": 1
+    },
+    {
+      "sample_id": "R01-OV1-002",
+      "roll_id": "ROLL-A101",
+      "oven_id": "OVEN-1",
+      "cord_grade": "NY66-1400D2",
+      "event_ts": 1735681800,
+      "rfl_solids_pct": 19.35,
+      "stretch_tension_n": 139.2,
+      "oven_zone_temp_c": 217.1,
+      "dwell_time_sec": 47.5,
+      "peel_force_n": 129.8,
+      "slot_mask": 1
+    },
+    {
+      "sample_id": "R01-OV2-003",
+      "roll_id": "ROLL-A102",
+      "oven_id": "OVEN-2",
+      "cord_grade": "NY66-1890D2",
+      "event_ts": 1735682400,
+      "rfl_solids_pct": 20.14,
+      "stretch_tension_n": 151.0,
+      "oven_zone_temp_c": 221.3,
+      "dwell_time_sec": 50.8,
+      "peel_force_n": 141.2,
+      "slot_mask": 1
+    },
+    {
+      "sample_id": "R01-OV2-004",
+      "roll_id": "ROLL-A102",
+      "oven_id": "OVEN-2",
+      "cord_grade": "NY66-1890D2",
+      "event_ts": 1735683000,
+      "rfl_solids_pct": 19.61,
+      "stretch_tension_n": 146.4,
+      "oven_zone_temp_c": 218.9,
+      "dwell_time_sec": 48.1,
+      "peel_force_n": 136.0,
+      "slot_mask": 1
+    },
+    {
+      "sample_id": "R01-OV3-005",
+      "roll_id": "ROLL-A103",
+      "oven_id": "OVEN-3",
+      "cord_grade": "NY6-1260D2",
+      "event_ts": 1735683600,
+      "rfl_solids_pct": 18.95,
+      "stretch_tension_n": 136.5,
+      "oven_zone_temp_c": 216.0,
+      "dwell_time_sec": 46.2,
+      "peel_force_n": 124.4,
+      "slot_mask": 1
+    },
+    {
+      "sample_id": "R01-OV3-006",
+      "roll_id": "ROLL-A103",
+      "oven_id": "OVEN-3",
+      "cord_grade": "NY6-1260D2",
+      "event_ts": 1735684200,
+      "rfl_solids_pct": 19.12,
+      "stretch_tension_n": 138.8,
+      "oven_zone_temp_c": 217.6,
+      "dwell_time_sec": 47.9,
+      "peel_force_n": 127.1,
+      "slot_mask": 1
+    },
+    {
+      "sample_id": "R01-PAD-007",
+      "roll_id": "ROLL-SPLICE",
+      "oven_id": "OVEN-2",
+      "cord_grade": "NY66-1400D2",
+      "event_ts": 1735684500,
+      "rfl_solids_pct": -999.0,
+      "stretch_tension_n": -999.0,
+      "oven_zone_temp_c": -999.0,
+      "dwell_time_sec": -999.0,
+      "peel_force_n": -999.0,
+      "slot_mask": 0
+    },
+    {
+      "sample_id": "R01-OV1-008",
+      "roll_id": "ROLL-A104",
+      "oven_id": "OVEN-1",
+      "cord_grade": "NY66-1400D2",
+      "event_ts": 1735685100,
+      "rfl_solids_pct": 20.05,
+      "stretch_tension_n": 148.9,
+      "oven_zone_temp_c": 220.2,
+      "dwell_time_sec": 49.6,
+      "peel_force_n": 138.9,
+      "slot_mask": 1
+    }
+  ]
+}
