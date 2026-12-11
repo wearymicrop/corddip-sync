@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import Sequence
+import threading
+from contextlib import contextmanager
+from typing import Iterator, Sequence
 
 from corddip_sync.oven_reduce.contracts import MergedOvenReduction
 from corddip_sync.oven_reduce.service import FixedExponentAccumulator
@@ -22,8 +24,45 @@ DEFAULT_INITIAL_WEIGHTS = (0.35, 0.25, 0.20, 0.15)
 DEFAULT_INITIAL_BIAS = 0.10
 
 
+class _GradientBuffer:
+    """单个累积作用域的精确梯度缓冲，绑定规则版本与账本代次。"""
+
+    __slots__ = (
+        "version",
+        "epoch",
+        "pending_samples",
+        "weight_acc",
+        "grad_w_accs",
+        "grad_b_acc",
+        "loss_acc",
+    )
+
+    def __init__(self, version: int | None = None) -> None:
+        self.version = version
+        self.epoch = 0
+        self.pending_samples = 0
+        self.weight_acc = FixedExponentAccumulator()
+        self.grad_w_accs = [FixedExponentAccumulator() for _ in range(4)]
+        self.grad_b_acc = FixedExponentAccumulator()
+        self.loss_acc = FixedExponentAccumulator()
+
+    def clear(self, version: int | None, epoch: int) -> None:
+        self.version = version
+        self.epoch = epoch
+        self.pending_samples = 0
+        self.weight_acc = FixedExponentAccumulator()
+        self.grad_w_accs = [FixedExponentAccumulator() for _ in range(4)]
+        self.grad_b_acc = FixedExponentAccumulator()
+        self.loss_acc = FixedExponentAccumulator()
+
+
 class PeelAccumService:
-    """维护版本绑定的微批梯度累积缓冲，支持确定性裁剪、幂等提交与冲突回滚。"""
+    """维护版本绑定的微批梯度累积缓冲，支持确定性裁剪、幂等提交与冲突回滚。
+
+    每个线程持有独立缓冲作用域：并发对账、五态试算与训练互不覆盖对方的
+    半成品梯度。账本代次（规则切换、迟到撤回、冲突回滚）通过全局 epoch
+    使所有线程的下一次访问自动作废旧缓冲，避免跨代次脏累积。
+    """
 
     def __init__(
         self,
@@ -34,12 +73,54 @@ class PeelAccumService:
         self._ledger = ledger
         self._initial_weights = initial_weights
         self._initial_bias = initial_bias
-        self._active_version: int | None = None
-        self._pending_samples = 0
-        self._weight_acc = FixedExponentAccumulator()
-        self._grad_w_accs = [FixedExponentAccumulator() for _ in range(4)]
-        self._grad_b_acc = FixedExponentAccumulator()
-        self._loss_acc = FixedExponentAccumulator()
+        self._local = threading.local()
+        self._state_lock = threading.Lock()
+        self._global_version: int | None = None
+        self._global_epoch = 0
+
+    def _buffer(self) -> _GradientBuffer:
+        buf = getattr(self._local, "buffer", None)
+        if buf is None:
+            buf = _GradientBuffer(self._global_version)
+            buf.epoch = self._global_epoch
+            self._local.buffer = buf
+        elif buf.epoch != self._global_epoch:
+            buf.clear(self._global_version, self._global_epoch)
+        return buf
+
+    @contextmanager
+    def _scratch_scope(self, rule_version: int) -> Iterator[None]:
+        """在当前线程临时挂载一次性缓冲，退出后恢复原缓冲。
+
+        试算路径（五态对拍等）据此完全隔离，既不销毁同线程正在累积的训练
+        半成品，也不向共享作用域写入任何中间态。
+        """
+        saved = getattr(self._local, "buffer", None)
+        scratch = _GradientBuffer(rule_version)
+        scratch.epoch = self._global_epoch
+        self._local.buffer = scratch
+        try:
+            yield
+        finally:
+            if saved is None:
+                try:
+                    del self._local.buffer
+                except AttributeError:
+                    pass
+            else:
+                self._local.buffer = saved
+
+    def _bump_epoch(self, version: int | None) -> None:
+        with self._state_lock:
+            self._global_version = version
+            self._global_epoch += 1
+            epoch = self._global_epoch
+        buf = getattr(self._local, "buffer", None)
+        if buf is None:
+            self._local.buffer = _GradientBuffer(version)
+            self._local.buffer.epoch = epoch
+        else:
+            buf.clear(version, epoch)
 
     def load_model_state(self, rule_version: int) -> PeelModelState:
         ckpt = self._ledger.latest_checkpoint(rule_version)
@@ -63,60 +144,76 @@ class PeelAccumService:
         )
 
     def reset_buffer(self, rule_version: int | None = None) -> None:
-        self._active_version = rule_version
-        self._pending_samples = 0
-        self._weight_acc = FixedExponentAccumulator()
-        self._grad_w_accs = [FixedExponentAccumulator() for _ in range(4)]
-        self._grad_b_acc = FixedExponentAccumulator()
-        self._loss_acc = FixedExponentAccumulator()
+        """仅清空当前线程的待提交缓冲，不影响其他并发作用域。"""
+        buf = self._buffer()
+        buf.clear(rule_version if rule_version is not None else buf.version, buf.epoch)
+
+    def invalidate_all_buffers(self, rule_version: int | None = None) -> None:
+        """规则切换、迟到撤回或冲突后作废所有线程的旧代次缓冲。"""
+        self._bump_epoch(rule_version)
 
     def ensure_version_epoch(self, rule_version: int) -> bool:
         """规则版本变更时强制清空旧代次梯度缓冲，防止跨版本脏累积。"""
-        if self._active_version is not None and self._active_version != rule_version:
-            self.reset_buffer(rule_version)
-            return True
-        if self._active_version is None:
-            self._active_version = rule_version
-        return False
+        with self._state_lock:
+            current = self._global_version
+            if current is None:
+                existing = getattr(self._local, "buffer", None)
+                current = None if existing is None else existing.version
+            changed = current is not None and current != rule_version
+            self._global_version = rule_version
+            if changed:
+                self._global_epoch += 1
+            epoch = self._global_epoch
+        buf = getattr(self._local, "buffer", None)
+        if buf is None:
+            self._local.buffer = _GradientBuffer(rule_version)
+            self._local.buffer.epoch = epoch
+        elif buf.epoch != epoch:
+            buf.clear(rule_version, epoch)
+        else:
+            buf.version = rule_version
+        return changed
 
     def accumulate_reduction(
         self,
         reduction: MergedOvenReduction,
         strict_version: bool = True,
     ) -> GradientBufferSnapshot:
-        if self._active_version is not None and self._active_version != reduction.rule_version:
+        buf = self._buffer()
+        if buf.version is not None and buf.version != reduction.rule_version:
             if strict_version:
                 raise VersionMismatchError(
-                    f"accumulator locked to rule_version={self._active_version}, "
+                    f"accumulator locked to rule_version={buf.version}, "
                     f"got {reduction.rule_version}"
                 )
-            self.reset_buffer(reduction.rule_version)
-        self._active_version = reduction.rule_version
+            buf.clear(reduction.rule_version, buf.epoch)
+        buf.version = reduction.rule_version
 
         for shard in sorted(reduction.oven_shards, key=lambda s: s.oven_id):
             if shard.sample_count <= 0 or shard.weight_sum <= 0.0:
                 continue
-            self._pending_samples += shard.sample_count
-            self._weight_acc.add(shard.weight_sum)
+            buf.pending_samples += shard.sample_count
+            buf.weight_acc.add(shard.weight_sum)
             for idx in range(4):
-                self._grad_w_accs[idx].add(shard.grad_weights_sum[idx])
-            self._grad_b_acc.add(shard.grad_bias_sum)
-            self._loss_acc.add(shard.loss_sum)
+                buf.grad_w_accs[idx].add(shard.grad_weights_sum[idx])
+            buf.grad_b_acc.add(shard.grad_bias_sum)
+            buf.loss_acc.add(shard.loss_sum)
         return self.buffer_snapshot()
 
     def buffer_snapshot(self) -> GradientBufferSnapshot:
+        buf = self._buffer()
         return GradientBufferSnapshot(
-            rule_version=self._active_version or 0,
-            pending_samples=self._pending_samples,
-            pending_weight=self._weight_acc.finalize(),
+            rule_version=buf.version or 0,
+            pending_samples=buf.pending_samples,
+            pending_weight=buf.weight_acc.finalize(),
             grad_weights_sum=(
-                self._grad_w_accs[0].finalize(),
-                self._grad_w_accs[1].finalize(),
-                self._grad_w_accs[2].finalize(),
-                self._grad_w_accs[3].finalize(),
+                buf.grad_w_accs[0].finalize(),
+                buf.grad_w_accs[1].finalize(),
+                buf.grad_w_accs[2].finalize(),
+                buf.grad_w_accs[3].finalize(),
             ),
-            grad_bias_sum=self._grad_b_acc.finalize(),
-            loss_sum=self._loss_acc.finalize(),
+            grad_bias_sum=buf.grad_b_acc.finalize(),
+            loss_sum=buf.loss_acc.finalize(),
         )
 
     def apply_accumulated_step(
@@ -126,6 +223,7 @@ class PeelAccumService:
         rule_version: int,
         commit_to_ledger: bool = True,
         expected_lock_rev: int | None = None,
+        model_state: PeelModelState | None = None,
     ) -> AccumulatedStepResult:
         if commit_to_ledger:
             receipt = self._ledger.lookup_replay(batch_id)
@@ -136,7 +234,7 @@ class PeelAccumService:
                     return self._receipt_result(ckpt)
 
         rule = self._ledger.fetch_rule_revision(rule_version)
-        state = self.load_model_state(rule_version)
+        state = self.load_model_state(rule_version) if model_state is None else model_state
         snap = self.buffer_snapshot()
         if snap.rule_version not in (0, rule_version):
             raise VersionMismatchError(
@@ -195,17 +293,24 @@ class PeelAccumService:
         rule_version: int,
         batch_id: str,
         payload_hash: str,
+        model_state: PeelModelState | None = None,
     ) -> AccumulatedStepResult:
-        """无副作用试算多微批累积结果，用于五态等价对拍。"""
-        self.reset_buffer(rule_version)
-        for red in reductions:
-            self.accumulate_reduction(red, strict_version=True)
-        return self.apply_accumulated_step(
-            batch_id=batch_id,
-            payload_hash=payload_hash,
-            rule_version=rule_version,
-            commit_to_ledger=False,
-        )
+        """无副作用试算多微批累积结果，用于五态等价对拍。
+
+        ``model_state`` 固定时，试算完全基于该快照，不读取并发训练正在推进的
+        最新检查点，从而保证对账结果可复现且不阻塞交班。整段试算运行在
+        线程私有的临时缓冲中，绝不触碰同线程的训练半成品或跨线程累积状态。
+        """
+        with self._scratch_scope(rule_version):
+            for red in reductions:
+                self.accumulate_reduction(red, strict_version=True)
+            return self.apply_accumulated_step(
+                batch_id=batch_id,
+                payload_hash=payload_hash,
+                rule_version=rule_version,
+                commit_to_ledger=False,
+                model_state=model_state,
+            )
 
     @staticmethod
     def _compute_step_result(

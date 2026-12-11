@@ -2,6 +2,7 @@
 
 from .contracts import (
     AuditJournalRow,
+    BatchPayloadMismatch,
     DipRuleRevision,
     LedgerConflictError,
     QuarantinedRollEntry,
@@ -12,6 +13,7 @@ from .service import RollLedgerStore
 
 __all__ = [
     "AuditJournalRow",
+    "BatchPayloadMismatch",
     "DipRuleRevision",
     "LedgerConflictError",
     "QuarantinedRollEntry",

@@ -45,8 +45,8 @@ PYTHONPATH=src python3 -m corddip_sync.cli fault-replay
 
 - `GET /healthz`：健康检查与当前激活规则版本。
 - `GET /routes`：列举已注册 HTTP 接口及说明。
-- `POST /v1/dip/ingest`：提交浸胶采样微批并落盘检查点（支持 `expected_lock_rev` 乐观锁与幂等重放）。
-- `POST /v1/dip/reconcile`：执行五态批不变等价校验并返回最大参数漂移量。
+- `POST /v1/dip/ingest`：提交浸胶采样微批并落盘检查点（支持 `expected_lock_rev` 乐观锁与幂等重放）。同一 `batch_id` 换料重报返回 `409 BATCH_PAYLOAD_MISMATCH` 并保留原回执；仅补接缝空位或打乱顺序的重试回放原检查点。
+- `POST /v1/dip/reconcile`：执行五态批不变等价校验并返回最大参数漂移量；结果固定在最近一次已确认检查点快照上，附 `snapshot_rationale` 与 `commits_after_snapshot` 说明并发期间是否有新提交。
 - `POST /v1/dip/retract`：登记迟到脱层卷批撤回并使受影响旧检查点失效。
 - `GET /v1/dip/ledger/status`：查看当前规则版本、最新检查点与隔离卷明细。
 

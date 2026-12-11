@@ -29,6 +29,11 @@ class FiveModeParityReport:
     max_bias_drift: float
     max_loss_drift: float
     outcomes: tuple[ModeOutcome, ...]
+    snapshot_lock_rev: int = 0
+    snapshot_step_count: int = 0
+    snapshot_policy: str = "confirmed_snapshot"
+    snapshot_rationale: str = ""
+    commits_after_snapshot: int = 0
 
 
 @dataclass(frozen=True, slots=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import asdict
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -13,7 +14,7 @@ from corddip_sync.fabric_intake.service import FabricIntakeService
 from corddip_sync.latex_norm.service import LatexNormService
 from corddip_sync.oven_reduce.service import OvenReduceService
 from corddip_sync.peel_accum.service import PeelAccumService
-from corddip_sync.roll_ledger.contracts import DipRuleRevision
+from corddip_sync.roll_ledger.contracts import BatchPayloadMismatch, DipRuleRevision
 from corddip_sync.roll_ledger.service import RollLedgerStore
 
 
@@ -48,6 +49,18 @@ class CordDipPipeline:
             candidate = default_data_dir() / "corddip_policy.json"
             if candidate.is_file():
                 self.ledger.load_policy_file(candidate)
+        # 同一规则版本的提交串行化：并发微批共享单一 WAL 账本时，写入段内的
+        # 读-改-写必须原子，否则会互相覆盖 lock_rev 并抛出冲突。
+        self._commit_locks: dict[int, threading.Lock] = {}
+        self._commit_locks_guard = threading.Lock()
+
+    def _commit_lock(self, rule_version: int) -> threading.Lock:
+        with self._commit_locks_guard:
+            lock = self._commit_locks.get(rule_version)
+            if lock is None:
+                lock = threading.Lock()
+                self._commit_locks[rule_version] = lock
+            return lock
 
     def close(self) -> None:
         self.ledger.close()
@@ -71,24 +84,31 @@ class CordDipPipeline:
         record_list = [dict(r) for r in raw_records]
         payload_hash = self.ledger.compute_payload_hash(record_list, rule.rule_version)
 
-        # 幂等检测：相同 batch_id 与 payload 直接返回原提交检查点
+        # 幂等判定：同一 batch_id 的载荷指纹已确定，先于任何计算与落盘做出裁决。
         existing = self.ledger.lookup_replay(batch_id)
-        if existing is not None and existing.payload_hash == payload_hash:
-            step = self.accum.apply_accumulated_step(
-                batch_id=batch_id,
-                payload_hash=payload_hash,
-                rule_version=rule.rule_version,
-                commit_to_ledger=True,
-            )
-            return {
-                "batch_id": batch_id,
-                "rule_version": rule.rule_version,
-                "replayed_from_receipt": True,
-                "checkpoint_id": step.checkpoint_id,
-                "lock_rev": step.lock_rev,
-                "weights_after": list(step.weights_after),
-                "bias_after": step.bias_after,
-            }
+        if existing is not None:
+            if existing.payload_hash != payload_hash:
+                # 同批换料：拒收，不触碰账本、不推进参数，旧回执与旧检查点原样保留。
+                self.accum.reset_buffer(rule.rule_version)
+                raise BatchPayloadMismatch(
+                    batch_id=batch_id,
+                    stored_payload_hash=existing.payload_hash,
+                    incoming_payload_hash=payload_hash,
+                )
+            # 重试仅补接缝空位或打乱顺序：直接回放原回执，不重复累加梯度。
+            ckpt = self.ledger.fetch_checkpoint_by_id(existing.checkpoint_id)
+            if ckpt is not None:
+                self.accum.reset_buffer(rule.rule_version)
+                return {
+                    "batch_id": batch_id,
+                    "rule_version": rule.rule_version,
+                    "replayed_from_receipt": True,
+                    "checkpoint_id": ckpt.checkpoint_id,
+                    "lock_rev": ckpt.lock_rev,
+                    "step_count": ckpt.step_count,
+                    "weights_after": list(ckpt.weights),
+                    "bias_after": ckpt.bias,
+                }
 
         envelope = self.intake.ingest_batch(
             batch_id=batch_id,
@@ -97,35 +117,65 @@ class CordDipPipeline:
             micro_batch_size=micro_batch_size,
         )
         bundles = self.norm.normalize_envelope(envelope)
-        state = self.accum.load_model_state(rule.rule_version)
 
-        # 第一遍归约生成卷批摘要，由 M5 脱层风控输出降权/隔离映射
-        initial_reduction = self.reducer.reduce_bundles(bundles, state.weights, state.bias)
-        verdict = self.guard.evaluate_rolls(
-            roll_summaries=initial_reduction.roll_summaries,
-            rule_version=rule.rule_version,
-            persist_quarantine=True,
-        )
-        weight_overrides = verdict.roll_weight_map if apply_guard_weights else None
+        # 同一规则版本内串行化「读最新参数 -> 归约 -> 提交」，避免并发微批
+        # 各自基于同一旧 lock_rev 提交而互相冲突或丢失更新。
+        with self._commit_lock(rule.rule_version):
+            state = self.accum.load_model_state(rule.rule_version)
+            # 持锁后再次确认：并发的同批换料可能在上方幂等判定之后才落盘。
+            existing = self.ledger.lookup_replay(batch_id)
+            if existing is not None:
+                if existing.payload_hash != payload_hash:
+                    self.accum.reset_buffer(rule.rule_version)
+                    raise BatchPayloadMismatch(
+                        batch_id=batch_id,
+                        stored_payload_hash=existing.payload_hash,
+                        incoming_payload_hash=payload_hash,
+                    )
+                ckpt = self.ledger.fetch_checkpoint_by_id(existing.checkpoint_id)
+                if ckpt is not None:
+                    self.accum.reset_buffer(rule.rule_version)
+                    return {
+                        "batch_id": batch_id,
+                        "rule_version": rule.rule_version,
+                        "replayed_from_receipt": True,
+                        "checkpoint_id": ckpt.checkpoint_id,
+                        "lock_rev": ckpt.lock_rev,
+                        "step_count": ckpt.step_count,
+                        "weights_after": list(ckpt.weights),
+                        "bias_after": ckpt.bias,
+                    }
 
-        # 第二遍按切片逐批归约并在 M4 中累积，保证微批与全批严格等价
-        self.accum.reset_buffer(rule.rule_version)
-        for bundle in bundles:
-            slice_red = self.reducer.reduce_bundles(
-                bundles=[bundle],
-                model_weights=state.weights,
-                model_bias=state.bias,
-                roll_weight_overrides=weight_overrides,
+            # 第一遍归约生成卷批摘要，由 M5 脱层风控输出降权/隔离映射
+            initial_reduction = self.reducer.reduce_bundles(bundles, state.weights, state.bias)
+            verdict = self.guard.evaluate_rolls(
+                roll_summaries=initial_reduction.roll_summaries,
+                rule_version=rule.rule_version,
+                persist_quarantine=True,
             )
-            self.accum.accumulate_reduction(slice_red, strict_version=True)
+            weight_overrides = verdict.roll_weight_map if apply_guard_weights else None
 
-        step = self.accum.apply_accumulated_step(
-            batch_id=batch_id,
-            payload_hash=payload_hash,
-            rule_version=rule.rule_version,
-            commit_to_ledger=True,
-            expected_lock_rev=expected_lock_rev,
-        )
+            # 第二遍按切片逐批归约并在 M4 中累积，保证微批与全批严格等价
+            self.accum.reset_buffer(rule.rule_version)
+            for bundle in bundles:
+                slice_red = self.reducer.reduce_bundles(
+                    bundles=[bundle],
+                    model_weights=state.weights,
+                    model_bias=state.bias,
+                    roll_weight_overrides=weight_overrides,
+                )
+                self.accum.accumulate_reduction(slice_red, strict_version=True)
+
+            lock_expect = state.lock_rev if expected_lock_rev is None else expected_lock_rev
+            step = self.accum.apply_accumulated_step(
+                batch_id=batch_id,
+                payload_hash=payload_hash,
+                rule_version=rule.rule_version,
+                commit_to_ledger=True,
+                expected_lock_rev=lock_expect,
+                model_state=state,
+            )
+
         safety = self.guard.verify_post_step_safety(step, verdict)
         recon = self.audit.reconcile_batch(envelope, step, verdict)
 
@@ -164,8 +214,11 @@ class CordDipPipeline:
         reason: str = "late_delamination_retraction",
     ) -> dict[str, object]:
         rule = self.ledger.fetch_rule_revision(rule_version)
-        ok = self.guard.retract_delaminated_roll(roll_id, rule.rule_version, reason=reason)
-        self.accum.reset_buffer(rule.rule_version)
+        # 撤回会批量失效该版本检查点；与提交串行化，避免「失效旧检查点」与
+        # 「并发新提交」交错导致回执指向已被撤回的基线。
+        with self._commit_lock(rule.rule_version):
+            ok = self.guard.retract_delaminated_roll(roll_id, rule.rule_version, reason=reason)
+            self.accum.invalidate_all_buffers(rule.rule_version)
         return {
             "roll_id": roll_id,
             "rule_version": rule.rule_version,

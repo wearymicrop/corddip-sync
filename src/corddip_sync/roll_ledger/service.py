@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 from .contracts import (
     AuditJournalRow,
+    BatchPayloadMismatch,
     DipRuleRevision,
     LedgerConflictError,
     QuarantinedRollEntry,
@@ -16,12 +18,20 @@ from .contracts import (
     RollCheckpoint,
 )
 
+PLACEHOLDER_ROLL_PREFIX = "ROLL-SPLICE"
+PLACEHOLDER_SAMPLE_PREFIX = "SPLICE-PAD"
+
 
 class RollLedgerStore:
-    """管理浸胶热定型规则版本、检查点快照、幂等令牌及迟到撤回。"""
+    """管理浸胶热定型规则版本、检查点快照、幂等令牌及迟到撤回。
+
+    单个 SQLite 连接以 ``check_same_thread=False`` 建立，并由进程内可重入锁
+    串行化全部读写，使并发接入线程共享同一 WAL 账本时不会出现跨线程游标竞争。
+    """
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self.db_path = str(db_path)
+        self._mutex = threading.RLock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._configure_wal()
@@ -65,10 +75,11 @@ class RollLedgerStore:
         self._conn.commit()
 
     def close(self) -> None:
-        self._conn.close()
+        with self._mutex:
+            self._conn.close()
 
     def upsert_rule_revision(self, rule: DipRuleRevision) -> DipRuleRevision:
-        with self._conn:
+        with self._mutex, self._conn:
             self._conn.execute(
                 """INSERT INTO dip_rule_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(rule_version) DO UPDATE SET
@@ -94,7 +105,8 @@ class RollLedgerStore:
             if rule_version is None
             else "SELECT * FROM dip_rule_revisions WHERE rule_version = ?"
         )
-        row = self._conn.execute(sql, () if rule_version is None else (rule_version,)).fetchone()
+        with self._mutex:
+            row = self._conn.execute(sql, () if rule_version is None else (rule_version,)).fetchone()
         if row is None:
             raise KeyError(f"dip rule revision not found: {rule_version}")
         return DipRuleRevision(
@@ -120,11 +132,12 @@ class RollLedgerStore:
         )
 
     def latest_checkpoint(self, rule_version: int) -> RollCheckpoint | None:
-        row = self._conn.execute(
-            "SELECT * FROM roll_checkpoints WHERE rule_version = ? AND active = 1 "
-            "ORDER BY lock_rev DESC, step_count DESC LIMIT 1",
-            (rule_version,),
-        ).fetchone()
+        with self._mutex:
+            row = self._conn.execute(
+                "SELECT * FROM roll_checkpoints WHERE rule_version = ? AND active = 1 "
+                "ORDER BY lock_rev DESC, step_count DESC LIMIT 1",
+                (rule_version,),
+            ).fetchone()
         return None if row is None else self._row_to_checkpoint(row)
 
     def commit_checkpoint(
@@ -134,7 +147,21 @@ class RollLedgerStore:
         batch_id: str | None = None,
         payload_hash: str | None = None,
     ) -> RollCheckpoint:
-        with self._conn:
+        with self._mutex, self._conn:
+            # 同批换料：batch_id 已存在且载荷指纹不同则拒收，旧回执与旧检查点保持原样
+            if batch_id and payload_hash:
+                receipt = self.lookup_replay(batch_id)
+                if receipt is not None:
+                    if receipt.payload_hash != payload_hash:
+                        raise BatchPayloadMismatch(
+                            batch_id=batch_id,
+                            stored_payload_hash=receipt.payload_hash,
+                            incoming_payload_hash=payload_hash,
+                        )
+                    # 同批同载荷重复提交：幂等返回原检查点，不重复落盘
+                    existing = self.fetch_checkpoint_by_id(receipt.checkpoint_id)
+                    if existing is not None:
+                        return existing
             current = self.latest_checkpoint(checkpoint.rule_version)
             actual_rev = 0 if current is None else current.lock_rev
             if actual_rev != expected_lock_rev:
@@ -154,7 +181,7 @@ class RollLedgerStore:
             )
             if batch_id and payload_hash:
                 self._conn.execute(
-                    "INSERT OR REPLACE INTO replay_tokens VALUES (?, ?, ?, ?, 'COMMITTED')",
+                    "INSERT INTO replay_tokens VALUES (?, ?, ?, ?, 'COMMITTED')",
                     (batch_id, stored.rule_version, payload_hash, stored.checkpoint_id),
                 )
             self._append_journal(
@@ -164,7 +191,8 @@ class RollLedgerStore:
         return stored
 
     def lookup_replay(self, batch_id: str) -> ReplayReceipt | None:
-        row = self._conn.execute("SELECT * FROM replay_tokens WHERE batch_id = ?", (batch_id,)).fetchone()
+        with self._mutex:
+            row = self._conn.execute("SELECT * FROM replay_tokens WHERE batch_id = ?", (batch_id,)).fetchone()
         if row is None:
             return None
         return ReplayReceipt(
@@ -174,13 +202,14 @@ class RollLedgerStore:
         )
 
     def fetch_checkpoint_by_id(self, checkpoint_id: str) -> RollCheckpoint | None:
-        row = self._conn.execute(
-            "SELECT * FROM roll_checkpoints WHERE checkpoint_id = ?", (checkpoint_id,)
-        ).fetchone()
+        with self._mutex:
+            row = self._conn.execute(
+                "SELECT * FROM roll_checkpoints WHERE checkpoint_id = ?", (checkpoint_id,)
+            ).fetchone()
         return None if row is None else self._row_to_checkpoint(row)
 
     def record_quarantine(self, entry: QuarantinedRollEntry) -> QuarantinedRollEntry:
-        with self._conn:
+        with self._mutex, self._conn:
             self._conn.execute(
                 """INSERT INTO quarantined_rolls VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(roll_id, rule_version) DO UPDATE SET
@@ -196,7 +225,7 @@ class RollLedgerStore:
         return entry
 
     def retract_roll_shard(self, roll_id: str, rule_version: int, reason: str) -> bool:
-        with self._conn:
+        with self._mutex, self._conn:
             self._conn.execute(
                 """INSERT INTO quarantined_rolls VALUES (?, 'RETRACTED', ?, ?, 0.0, 1)
                 ON CONFLICT(roll_id, rule_version) DO UPDATE SET
@@ -211,17 +240,19 @@ class RollLedgerStore:
         return True
 
     def is_roll_retracted(self, roll_id: str, rule_version: int) -> bool:
-        row = self._conn.execute(
-            "SELECT retracted FROM quarantined_rolls WHERE roll_id = ? AND rule_version = ?",
-            (roll_id, rule_version),
-        ).fetchone()
+        with self._mutex:
+            row = self._conn.execute(
+                "SELECT retracted FROM quarantined_rolls WHERE roll_id = ? AND rule_version = ?",
+                (roll_id, rule_version),
+            ).fetchone()
         return bool(row and int(row["retracted"]) == 1)
 
     def list_quarantined(self, rule_version: int) -> list[QuarantinedRollEntry]:
-        rows = self._conn.execute(
-            "SELECT * FROM quarantined_rolls WHERE rule_version = ? ORDER BY roll_id ASC",
-            (rule_version,),
-        ).fetchall()
+        with self._mutex:
+            rows = self._conn.execute(
+                "SELECT * FROM quarantined_rolls WHERE rule_version = ? ORDER BY roll_id ASC",
+                (rule_version,),
+            ).fetchall()
         return [
             QuarantinedRollEntry(
                 roll_id=str(r["roll_id"]), oven_id=str(r["oven_id"]),
@@ -232,9 +263,10 @@ class RollLedgerStore:
         ]
 
     def list_journal(self, limit: int = 30) -> list[AuditJournalRow]:
-        rows = self._conn.execute(
-            "SELECT * FROM audit_journal ORDER BY event_id DESC LIMIT ?", (limit,)
-        ).fetchall()
+        with self._mutex:
+            rows = self._conn.execute(
+                "SELECT * FROM audit_journal ORDER BY event_id DESC LIMIT ?", (limit,)
+            ).fetchall()
         return [
             AuditJournalRow(
                 event_id=int(r["event_id"]), event_kind=str(r["event_kind"]),
@@ -246,12 +278,39 @@ class RollLedgerStore:
 
     @staticmethod
     def compute_payload_hash(records: list[dict[str, object]], rule_version: int) -> str:
+        """计算与记录顺序、接缝填充槽无关的规范化载荷指纹。
+
+        重试只补接缝空位或打乱上报顺序时，指纹必须与首次提交完全一致，
+        才能命中幂等回执；因此先按规范键排序并剔除 ``slot_mask==0`` 与
+        ``ROLL-SPLICE`` / ``SPLICE-PAD`` 哨兵填充行，再计算哈希。
+        """
+        canonical_records = RollLedgerStore._canonical_payload_records(records)
         canonical = json.dumps(
-            {"rule_version": rule_version, "records": records},
+            {"rule_version": rule_version, "records": canonical_records},
             sort_keys=True,
             separators=(",", ":"),
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+    @staticmethod
+    def _canonical_payload_records(records: list[dict[str, object]]) -> list[dict[str, object]]:
+        kept: list[dict[str, object]] = []
+        for row in records:
+            roll_id = str(row.get("roll_id", ""))
+            sample_id = str(row.get("sample_id", ""))
+            if int(row.get("slot_mask", 1) or 0) == 0:
+                continue
+            if roll_id.startswith(PLACEHOLDER_ROLL_PREFIX) or sample_id.startswith(PLACEHOLDER_SAMPLE_PREFIX):
+                continue
+            kept.append({str(k): row[k] for k in sorted(row)})
+        kept.sort(
+            key=lambda r: (
+                str(r.get("oven_id", "")),
+                str(r.get("roll_id", "")),
+                str(r.get("sample_id", "")),
+            )
+        )
+        return kept
 
     def _append_journal(
         self,

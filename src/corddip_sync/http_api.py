@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse
 
 from corddip_sync.peel_accum.contracts import VersionMismatchError
 from corddip_sync.pipeline import CordDipPipeline
-from corddip_sync.roll_ledger.contracts import LedgerConflictError
+from corddip_sync.roll_ledger.contracts import BatchPayloadMismatch, LedgerConflictError
 
 REGISTERED_ROUTES = (
     {"method": "GET", "path": "/healthz", "summary": "服务健康探针与账本连接检查"},
@@ -95,6 +95,15 @@ class CordDipHttpApp:
                 return HTTPStatus.OK, self.pipeline.retract_roll(roll_id, rule_version=rv, reason=reason)
 
             return HTTPStatus.NOT_FOUND, {"error": f"route not found: {verb} {path}"}
+        except BatchPayloadMismatch as exc:
+            return HTTPStatus.CONFLICT, {
+                "error": str(exc),
+                "code": "BATCH_PAYLOAD_MISMATCH",
+                "batch_id": exc.batch_id,
+                "stored_payload_hash": exc.stored_payload_hash,
+                "incoming_payload_hash": exc.incoming_payload_hash,
+                "receipt_preserved": True,
+            }
         except LedgerConflictError as exc:
             return HTTPStatus.CONFLICT, {"error": str(exc), "code": "LEDGER_CONFLICT"}
         except (ValueError, KeyError, VersionMismatchError) as exc:

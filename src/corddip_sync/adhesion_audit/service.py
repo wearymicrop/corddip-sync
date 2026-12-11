@@ -13,7 +13,7 @@ from corddip_sync.fabric_intake.contracts import IntakeBatchEnvelope
 from corddip_sync.fabric_intake.service import FabricIntakeService
 from corddip_sync.latex_norm.service import LatexNormService
 from corddip_sync.oven_reduce.service import FixedExponentAccumulator, OvenReduceService
-from corddip_sync.peel_accum.contracts import AccumulatedStepResult
+from corddip_sync.peel_accum.contracts import AccumulatedStepResult, PeelModelState
 from corddip_sync.peel_accum.service import PeelAccumService
 from corddip_sync.roll_ledger.service import RollLedgerStore
 
@@ -48,13 +48,26 @@ class AdhesionAuditService:
         rule_version: int,
         tolerance: float = 1e-11,
         seed: int = 202611,
+        model_state: PeelModelState | None = None,
     ) -> FiveModeParityReport:
-        """执行单条、微批、全批、随机打乱与填充空位五种运行形态等价验证。"""
+        """执行单条、微批、全批、随机打乱与填充空位五种运行形态等价验证。
+
+        并发策略：对账固定一个已确认的模型快照（默认读取当前最新活跃检查点，
+        也可由调用方显式传入），五种形态全部基于同一快照试算，绝不读写训练
+        累积缓冲、绝不持有提交锁。这样对账可以在训练持续提交时立即返回，
+        交班不会被「等待最新回执」阻塞；同时因为快照自带 lock_rev 与
+        step_count，期间发生的后续提交可被明确计数并说明，而不是让对账结果
+        在运行中漂移。
+        """
         base_rows = [dict(r) for r in raw_records]
         shuffled_rows = [dict(r) for r in raw_records]
         rng = random.Random(seed)
         rng.shuffle(shuffled_rows)
         padded_rows = self._intake.inject_padding_slots(base_rows, pad_count=5)
+
+        snapshot = model_state if model_state is not None else self._accum.load_model_state(rule_version)
+        snapshot_lock_rev = snapshot.lock_rev
+        snapshot_step_count = snapshot.step_count
 
         mode_specs = (
             ("single_item", base_rows, 1),
@@ -72,9 +85,11 @@ class AdhesionAuditService:
                     rows=rows,
                     rule_version=rule_version,
                     micro_batch_size=mb_size,
+                    model_state=snapshot,
                 )
             )
 
+        commits_after = self._count_commits_after(rule_version, snapshot_lock_rev)
         ref = outcomes[0]
         max_w_drift = 0.0
         max_b_drift = 0.0
@@ -91,6 +106,13 @@ class AdhesionAuditService:
             and max_l_drift <= tolerance
             and all(o.valid_samples == ref.valid_samples for o in outcomes)
         )
+        rationale = (
+            "对账固定于最近一次已确认检查点快照 (lock_rev="
+            f"{snapshot_lock_rev}, step_count={snapshot_step_count})："
+            "五态全部基于同一参数基线试算，既不等待后续补报的最新回执，"
+            "也不会漏掉并发进展——期间新提交数单独计数为 "
+            f"{commits_after}，交班可据此决定是否需要再对一次。"
+        )
         return FiveModeParityReport(
             rule_version=rule_version,
             tolerance=tolerance,
@@ -99,7 +121,19 @@ class AdhesionAuditService:
             max_bias_drift=max_b_drift,
             max_loss_drift=max_l_drift,
             outcomes=tuple(outcomes),
+            snapshot_lock_rev=snapshot_lock_rev,
+            snapshot_step_count=snapshot_step_count,
+            snapshot_policy="confirmed_snapshot",
+            snapshot_rationale=rationale,
+            commits_after_snapshot=commits_after,
         )
+
+    def _count_commits_after(self, rule_version: int, snapshot_lock_rev: int) -> int:
+        """统计快照之后已提交的检查点数，用于说明对账期间是否有并发进展。"""
+        latest = self._ledger.latest_checkpoint(rule_version)
+        if latest is None:
+            return 0
+        return max(0, latest.lock_rev - snapshot_lock_rev)
 
     def reconcile_batch(
         self,
@@ -224,6 +258,7 @@ class AdhesionAuditService:
         rows: Sequence[Mapping[str, object]],
         rule_version: int,
         micro_batch_size: int,
+        model_state: PeelModelState | None = None,
     ) -> ModeOutcome:
         envelope = self._intake.ingest_batch(
             batch_id=f"parity-{mode_name}",
@@ -232,7 +267,7 @@ class AdhesionAuditService:
             micro_batch_size=micro_batch_size,
         )
         bundles = self._norm.normalize_envelope(envelope)
-        state = self._accum.load_model_state(rule_version)
+        state = model_state if model_state is not None else self._accum.load_model_state(rule_version)
         reductions = [
             self._reducer.reduce_bundles([bundle], state.weights, state.bias)
             for bundle in bundles
@@ -242,6 +277,7 @@ class AdhesionAuditService:
             rule_version=rule_version,
             batch_id=f"parity-{mode_name}",
             payload_hash=f"hash-{mode_name}",
+            model_state=state,
         )
         return ModeOutcome(
             mode_name=mode_name,

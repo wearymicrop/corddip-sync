@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from corddip_sync.roll_ledger.contracts import (
+    BatchPayloadMismatch,
     DipRuleRevision,
     LedgerConflictError,
     QuarantinedRollEntry,
@@ -132,6 +133,34 @@ class TestRollLedgerStore(unittest.TestCase):
         h3 = RollLedgerStore.compute_payload_hash([{"a": 1, "b": 2}], rule_version=2)
         self.assertEqual(h1, h2)
         self.assertNotEqual(h1, h3)
+
+    def test_same_batch_changed_payload_is_rejected_and_receipt_preserved(self) -> None:
+        store = RollLedgerStore(":memory:")
+        self.addCleanup(store.close)
+        store.upsert_rule_revision(_make_rule(1))
+        ckpt = RollCheckpoint("ckpt-orig", 1, 0, 1, (0.3, 0.2, 0.1, 0.1), 0.1, 5, "h-orig")
+        store.commit_checkpoint(ckpt, expected_lock_rev=0, batch_id="b-keep", payload_hash="h-orig")
+        before = store.latest_checkpoint(1)
+
+        other = RollCheckpoint("ckpt-other", 1, 0, 2, (0.0, 0.0, 0.0, 0.0), 0.0, 9, "h-other")
+        with self.assertRaises(BatchPayloadMismatch):
+            store.commit_checkpoint(other, expected_lock_rev=0, batch_id="b-keep", payload_hash="h-other")
+
+        receipt = store.lookup_replay("b-keep")
+        assert receipt is not None
+        self.assertEqual(receipt.checkpoint_id, "ckpt-orig")
+        self.assertEqual(receipt.payload_hash, "h-orig")
+        self.assertEqual(store.latest_checkpoint(1), before)
+
+    def test_same_batch_identical_payload_commit_is_idempotent(self) -> None:
+        store = RollLedgerStore(":memory:")
+        self.addCleanup(store.close)
+        store.upsert_rule_revision(_make_rule(1))
+        ckpt = RollCheckpoint("ckpt-1", 1, 0, 1, (0.3, 0.2, 0.1, 0.1), 0.1, 5, "h-1")
+        first = store.commit_checkpoint(ckpt, expected_lock_rev=0, batch_id="b-1", payload_hash="h-1")
+        again = store.commit_checkpoint(ckpt, expected_lock_rev=0, batch_id="b-1", payload_hash="h-1")
+        self.assertEqual(first, again)
+        self.assertEqual(first.lock_rev, 1)
 
 
 if __name__ == "__main__":

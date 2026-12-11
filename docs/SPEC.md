@@ -30,10 +30,36 @@
 
 ### 2.1 批次提交与幂等重放
 
-1. 计算 `(rule_version, canonical_records)` 的 `payload_hash`。
-2. 查询 `replay_tokens` 表：若 `batch_id` 已提交且 `payload_hash` 一致，直接返回原检查点，设置 `replayed_from_receipt=True`，不重复累加梯度。
-3. 新批次经 `fabric_intake -> latex_norm -> oven_reduce -> delam_guard -> peel_accum` 处理，使用 `expected_lock_rev` 发起原子写入。
-4. 若账本当前 `lock_rev` 与期望值不符，抛出 `LedgerConflictError` 并立即清空内存中的待提交梯度缓冲区，保证无脏状态残留。
+1. 计算 `(rule_version, canonical_records)` 的 `payload_hash`。规范化规则如下：
+   - 剔除 `slot_mask == 0` 的填充槽位，以及 `roll_id` 以 `ROLL-SPLICE` 开头或
+     `sample_id` 以 `SPLICE-PAD` 开头的换卷接缝哨兵行；
+   - 剩余记录按 `(oven_id, roll_id, sample_id)` 规范排序，并按键名排序序列化。
+   因此「只补接缝空位」或「仅打乱上报顺序」的重试产生与首次提交**完全相同**的
+   指纹，可稳定命中幂等回执。
+2. 查询 `replay_tokens` 表：
+   - 若 `batch_id` 已提交且 `payload_hash` 一致，直接返回原检查点，设置
+     `replayed_from_receipt=True`，不重复累加梯度，回执与检查点均不被改写；
+   - 若 `batch_id` 已提交但 `payload_hash` 不一致（同批换料），抛出
+     `BatchPayloadMismatch`（`LedgerConflictError` 子类）拒收该批次：**不写账本、
+     不推进参数、不覆盖旧回执**，HTTP 返回 `409 BATCH_PAYLOAD_MISMATCH` 并标注
+     `receipt_preserved=true`。
+3. 新批次经 `fabric_intake -> latex_norm -> oven_reduce -> delam_guard -> peel_accum`
+   处理，使用 `expected_lock_rev` 发起原子写入。同一 `rule_version` 内的
+   「读取最新参数 -> 归约 -> 提交」在进程内串行化，多烘箱/多卷次并发报批不会
+   基于同一旧 `lock_rev` 互相冲突或丢失更新。
+4. 若账本当前 `lock_rev` 与期望值不符，抛出 `LedgerConflictError` 并立即清空内存中的
+   待提交梯度缓冲区，保证无脏状态残留。
+
+### 2.1.1 并发对账与训练隔离
+
+- 梯度累积缓冲按线程隔离；对账/试算在一次性临时缓冲中运行，既不读取训练正在
+  推进的中间态，也不会清空或覆盖训练的半成品梯度。
+- 对账固定于最近一次**已确认**检查点快照（`snapshot_lock_rev` / `snapshot_step_count`），
+  五种运行形态全部基于同一参数基线试算，因此不等待后续补报回执即可返回，
+  交班不会被阻塞；对账期间发生的后续提交以 `commits_after_snapshot` 单独计数，
+  供交班判断是否需要再对一次，既不会漏报进展，也不会让结果在运行中漂移。
+- 规则版本切换、迟到撤回与冲突回滚通过全局代次（epoch）作废所有线程的旧缓冲，
+  防止跨代次脏累积。
 
 ### 2.2 脱层风控分级裁决
 

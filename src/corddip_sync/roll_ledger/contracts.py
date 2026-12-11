@@ -17,6 +17,32 @@ class LedgerConflictError(RuntimeError):
         )
 
 
+class BatchPayloadMismatch(LedgerConflictError):
+    """同一 batch_id 以不同物料载荷重报时拒收，原回执保持不变。
+
+    继承 ``LedgerConflictError`` 以便既有乐观锁冲突处理路径统一按 409 拒收，
+    但语义上是幂等键冲突而非版本号冲突，因此额外携带载荷指纹便于审计。
+    """
+
+    def __init__(
+        self,
+        batch_id: str,
+        stored_payload_hash: str,
+        incoming_payload_hash: str,
+    ) -> None:
+        self.batch_id = batch_id
+        self.stored_payload_hash = stored_payload_hash
+        self.incoming_payload_hash = incoming_payload_hash
+        self.key = f"batch_id={batch_id}"
+        self.expected_rev = -1
+        self.actual_rev = -1
+        RuntimeError.__init__(
+            self,
+            f"batch {batch_id!r} already committed with payload hash "
+            f"{stored_payload_hash}, rejecting different payload {incoming_payload_hash}",
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class DipRuleRevision:
     """浸胶工艺规则版本记录。"""
